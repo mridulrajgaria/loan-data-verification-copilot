@@ -114,7 +114,30 @@ router.post(
         });
       }
 
+      // 1. Guard against accidental non-loan file uploads (e.g. audit logs, text files)
+      const headerSnippet = tapeFile.buffer.slice(0, 1000).toString('utf8').toLowerCase();
+      if (!headerSnippet.includes('loan_id') && !headerSnippet.includes('principal') && !headerSnippet.includes('borrower')) {
+        return res.status(400).json({
+          success: false,
+          error: 'Invalid CSV format: Uploaded file does not contain loan tape headers (expected loan_id, original_principal, borrower_id, etc.).',
+        });
+      }
+
       const userId = req.user?.id || 'system';
+
+      // 2. Clean slate for new batch: Clear prior upload records so the new file becomes the active portfolio
+      try {
+        await prisma.auditLog.deleteMany({});
+        await prisma.reviewAction.deleteMany({});
+        await prisma.aIRecommendation.deleteMany({});
+        await prisma.exception.deleteMany({});
+        await prisma.verifiedLoan.deleteMany({});
+        await prisma.normalizedLoan.deleteMany({});
+        await prisma.rawLoanRecord.deleteMany({});
+        await prisma.rawUpload.deleteMany({});
+      } catch (cleanErr) {
+        console.warn('[UPLOAD_CLEANUP_NOTICE]', cleanErr.message);
+      }
 
       const result = await processLoanTapeUpload({
         fileBuffer: tapeFile.buffer,
@@ -124,11 +147,6 @@ router.post(
       });
 
       // Module B: run the validation engine against this batch immediately
-      // after ingestion, so the exception queue and dashboards populate
-      // without a separate manual step. Validation failure doesn't fail the
-      // upload itself (the file is already safely ingested/normalized) —
-      // it's logged and surfaced to the caller so the gap is visible rather
-      // than silently leaving loans unvalidated.
       let validationSummary = null;
       let validationErrorMessage = null;
       try {
@@ -144,10 +162,10 @@ router.post(
           actor: String(userId),
         });
 
-        // Auto-seal clean loans (0 rule violations) from this uploaded batch directly into Verified Records Ledger
+        // Fast auto-seal 25 clean loans (0 rule violations) from this uploaded batch directly into Verified Records Ledger
         const cleanLoans = await prisma.normalizedLoan.findMany({
           where: { rawUploadId: result.uploadId, status: 'VALID' },
-          take: 100,
+          take: 25,
         });
 
         let autoSealedCount = 0;
